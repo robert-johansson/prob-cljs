@@ -145,6 +145,21 @@
     (binding [erp/*trace-state* nil]
       (dist/propose* d current-value))))
 
+(defn- reused-choices-lp
+  "Change in prior log-prob of the choices replayed from old-trace.
+   A replayed choice keeps its value, but its distribution may depend on the
+   proposed choice at addr, so its log-prob can differ between the traces.
+   Freshly sampled choices are excluded: their prior and proposal terms cancel."
+  [old-trace new-trace addr]
+  (reduce-kv (fn [acc a {:keys [log-prob erp-id]}]
+               (let [old-entry (get old-trace a)]
+                 (if (and old-entry
+                          (not= a addr)
+                          (= erp-id (:erp-id old-entry)))
+                   (+ acc (- log-prob (:log-prob old-entry)))
+                   acc)))
+             0.0 new-trace))
+
 (defn- mh-step
   "One MH step: propose at a random address, accept or reject.
    Pure function from old MH state to new MH state."
@@ -161,6 +176,7 @@
       old-state
       ;; Compute MH acceptance ratio:
       ;; For prior proposals: α = exp(score' - score) × (old_size / new_size)
+      ;;                          × Π p'(x_j)/p(x_j) over the replayed choices x_j
       ;; For drift proposals: add p(x'_i)/p(x_i) × q(x_i|x'_i)/q(x'_i|x_i)
       (let [{new-score :score, new-size :size} new-result
             ;; Check for drift proposal correction from the proposed entry
@@ -176,6 +192,7 @@
             log-accept (+ (- new-score old-score)
                           (- (js/Math.log old-size)
                              (js/Math.log new-size))
+                          (reused-choices-lp old-trace (:trace new-result) addr)
                           proposal-correction)]
         (if (< (js/Math.log (erp/rand)) log-accept)
           new-result
@@ -315,6 +332,7 @@
             log-accept (+ (* beta (- new-score old-score))
                           (- (js/Math.log old-size)
                              (js/Math.log new-size))
+                          (reused-choices-lp old-trace (:trace new-result) addr)
                           proposal-correction)]
         (if (< (js/Math.log (erp/rand)) log-accept)
           new-result
@@ -398,19 +416,18 @@
           (if (rejection? e) nil (throw e)))))
     (:enum-domains @ts)))
 
-(defn- odometer-step
-  "Advance an odometer (vector of indices) given domain sizes.
-   Returns nil when all combinations exhausted."
-  [indices sizes]
-  (let [n (count indices)]
-    (loop [i (dec n)
-           indices indices]
-      (if (neg? i)
-        nil ;; overflow — all combos done
-        (let [next-val (inc (nth indices i))]
-          (if (< next-val (nth sizes i))
-            (assoc indices i next-val)
-            (recur (dec i) (assoc indices i 0))))))))
+(defn- check-enumerable
+  "Throw if any discovered choice point has no finite domain."
+  [domains]
+  (when-let [d (first (filter #(nil? (:domain %)) domains))]
+    (throw (ex-info "enumeration-query: continuous (non-enumerable) ERP encountered"
+                    {:erp d}))))
+
+(defn- enum-result
+  "Value and total log-prob (choices + score) of a completed traced execution."
+  [{:keys [trace score value]}]
+  {:value value
+   :log-prob (+ (reduce + 0.0 (map :log-prob (vals trace))) score)})
 
 (defn- enum-normalize
   "Normalize a seq of {:value :log-prob} results into (values probs)."
@@ -438,28 +455,69 @@
         ts (make-replay-state old-trace -1)
         result (execute-traced thunk ts)]
     (when result
-      (let [choice-lps (map (fn [[_addr entry]] (:log-prob entry)) (:trace result))
-            total-lp (+ (reduce + 0.0 choice-lps) (:score result))]
-        {:value (:value result) :log-prob total-lp}))))
+      (enum-result result))))
+
+(defn- check-enum-size
+  "Throw if a path's choice points allow more than max-enum-combos combinations.
+   Exact for models with a fixed set of choices. For recursive models it stops
+   unbounded enumeration early; pass :max-executions to enumerate those partially."
+  [enum-domains]
+  (let [combos (reduce * 1 (map #(count (:domain %)) enum-domains))]
+    (when (> combos max-enum-combos)
+      (throw (ex-info "enumeration-query: too many combinations"
+                      {:combos combos :limit max-enum-combos})))))
+
+(defn- enum-alternatives
+  "Untried siblings of a path: for each choice point from index n onwards,
+   the prefix leading there extended with every other value in its domain."
+  [prefix-indices enum-domains new-trace]
+  (let [n (count prefix-indices)]
+    (loop [i n, path prefix-indices, replay (select-keys new-trace (range n)), acc []]
+      (if (= i (count enum-domains))
+        {:path path :alternatives acc}
+        (let [{:keys [domain erp-id log-probs]} (nth enum-domains i)
+              entry (get new-trace i)
+              chosen (first (keep-indexed (fn [k v] (when (= v (:value entry)) k)) domain))
+              others (for [k (range (count domain))
+                           :when (and (not= k chosen)
+                                      (not= (nth log-probs k) ##-Inf))]
+                       {:indices (conj path k)
+                        :replay (assoc replay i {:value (nth domain k)
+                                                 :erp-id erp-id
+                                                 :log-prob 0.0})})]
+          (recur (inc i) (conj path chosen) (assoc replay i entry) (into acc others)))))))
 
 (defn- full-enum
-  "Exhaustive odometer enumeration over all combinations."
-  [thunk domains max-execs]
-  (let [sizes (mapv #(count (:domain %)) domains)
-        total-combos (reduce * 1 sizes)]
-    (when (and (nil? max-execs) (> total-combos max-enum-combos))
+  "Exhaustive enumeration over execution paths.
+   Each run replays a prefix of choices and completes the path by sampling. The
+   choice points it meets after the prefix yield the sibling paths still to run.
+   Every path is therefore run exactly once, even when later choices depend on
+   the values of earlier ones."
+  [thunk max-execs]
+  ;; paths is a FIFO queue: the first `executed` entries have been run
+  (loop [paths [{:indices [] :replay {}}]
+         results []
+         executed 0]
+    (when (and (nil? max-execs) (> (count paths) max-enum-combos))
       (throw (ex-info "enumeration-query: too many combinations"
-                      {:combos total-combos :limit max-enum-combos})))
-    (loop [indices (vec (repeat (count domains) 0))
-           acc (transient [])
-           executed 0]
-      (if (or (nil? indices)
-              (and max-execs (>= executed max-execs)))
-        (persistent! acc)
-        (let [result (enum-execute-combo thunk domains indices)]
-          (recur (odometer-step indices sizes)
-                 (if result (conj! acc result) acc)
-                 (inc executed)))))))
+                      {:limit max-enum-combos})))
+    (if (or (= executed (count paths))
+            (and max-execs (>= executed max-execs)))
+      ;; Report in domain order, independent of the order paths were run
+      (map :result (sort-by :path results))
+      (let [{:keys [indices replay]} (nth paths executed)
+            ts (make-replay-state replay -1)
+            _ (vswap! ts assoc :enum-discovery true :enum-domains [])
+            result (execute-traced thunk ts)
+            {:keys [enum-domains new-trace]} @ts
+            _ (check-enumerable enum-domains)
+            _ (when (nil? max-execs) (check-enum-size enum-domains))
+            {:keys [path alternatives]} (enum-alternatives indices enum-domains new-trace)]
+        (recur (into paths alternatives)
+               (if result
+                 (conj results {:path path :result (enum-result result)})
+                 results)
+               (inc executed))))))
 
 (defn- pq-pop-max
   "Pop the highest log-prob item from a priority queue (vector)."
@@ -513,9 +571,7 @@
    (let [{:keys [strategy max-executions]
           :or {strategy :full}} opts
          domains (discover-enum-domains thunk)
-         _ (when (some #(nil? (:domain %)) domains)
-             (throw (ex-info "enumeration-query: continuous (non-enumerable) ERP encountered"
-                             {:erp (first (filter #(nil? (:domain %)) domains))})))]
+         _ (check-enumerable domains)]
      (if (zero? (count domains))
        ;; No random choices: just run the thunk
        (let [result (try {:value (thunk)} (catch :default e (if (rejection? e) nil (throw e))))]
@@ -525,7 +581,7 @@
        ;; Enumerate
        (let [results (case strategy
                        :likely-first (likely-first-enum thunk domains max-executions)
-                       :full (full-enum thunk domains max-executions)
+                       :full (full-enum thunk max-executions)
                        (throw (ex-info (str "enumeration-query: unknown strategy " strategy)
                                        {:strategy strategy})))]
          (enum-normalize results))))))
