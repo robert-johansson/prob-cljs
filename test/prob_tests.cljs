@@ -2057,6 +2057,86 @@
     (= @called 10)))
 
 ;; ---------------------------------------------------------------------------
+;; Correctness against exact posteriors
+;; ---------------------------------------------------------------------------
+
+(println "=== Exact Posteriors ===")
+
+(set-seed! 42)
+
+(defn- prob-of
+  "Probability of value v in an enumeration-style [values probs] result."
+  [[values probs] v]
+  (get (zipmap values probs) v 0))
+
+;; MH: a choice whose distribution depends on another choice
+
+(defn- noisy-effect []
+  (let [cause (flip 0.5)
+        effect (flip (if cause 0.9 0.1))]
+    (condition effect)
+    cause))
+
+(test-assert "mh: cause given effect is 0.9"
+  (let [samples (mh-query-fn 10000 2 noisy-effect)]
+    (approx= (mean (map #(if % 1 0) samples)) 0.9 0.03)))
+
+(test-assert "mh: coin bias via condition matches Beta(5,2) mean"
+  (let [samples (mh-query 5000 5
+                  (let [bias (beta 1 1)]
+                    (doseq [obs [true true true false true]]
+                      (condition (= obs (flip bias))))
+                    bias))]
+    (approx= (mean samples) (/ 5 7) 0.04)))
+
+(test-assert "mh: latent Gaussian chain matches conjugate posterior"
+  ;; mu ~ N(0,1), x ~ N(mu,1), 2.0 ~ N(x,1)  =>  E[mu] = 2/3, E[x] = 4/3
+  (let [samples (mh-query 20000 3
+                  (let [mu (gaussian 0 1)
+                        x (gaussian mu 1)]
+                    (observe (gaussian-dist x 1) 2.0)
+                    [mu x]))]
+    (and (approx= (mean (map first samples)) (/ 2 3) 0.1)
+         (approx= (mean (map second samples)) (/ 4 3) 0.1))))
+
+(test-assert "ais: cause given effect is 0.9"
+  (approx= (prob-of (ais-query-fn 400 noisy-effect) true) 0.9 0.07))
+
+;; Enumeration: the set of choices depends on earlier choices.
+;; Repeated because the first path explored is random.
+
+(test-assert "enum: choice made in only one branch"
+  (every? #(approx= (prob-of % true) 0.25 1e-9)
+          (repeatedly 20 #(enumeration-query (if (flip) (flip) false)))))
+
+(test-assert "enum: condition between two choices"
+  (every? #(approx= (prob-of % true) 0.5 1e-9)
+          (repeatedly 20 #(enumeration-query
+                            (let [a (flip)]
+                              (condition a)
+                              (flip))))))
+
+(test-assert "enum: bounded recursion"
+  (letfn [(geom [depth]
+            (if (and (< depth 3) (flip)) (inc (geom (inc depth))) 0))]
+    (let [result (enumeration-query (geom 0))]
+      (and (approx= (prob-of result 0) 0.5 1e-9)
+           (approx= (prob-of result 1) 0.25 1e-9)
+           (approx= (prob-of result 2) 0.125 1e-9)
+           (approx= (prob-of result 3) 0.125 1e-9)))))
+
+(test-assert "enum: values are reported in domain order"
+  (= [[0 true] [0 false] [1 true] [1 false]]
+     (vec (first (enumeration-query [(random-integer 2) (flip)])))))
+
+(test-assert "enum: unbounded recursion fails fast, or is cut by max-executions"
+  (letfn [(geom [] (if (flip) (inc (geom)) 0))]
+    (and (try (enumeration-query-fn geom) false
+              (catch :default _ true))
+         (approx= (prob-of (enumeration-query-fn {:max-executions 30} geom) 0)
+                  0.5 0.001))))
+
+;; ---------------------------------------------------------------------------
 ;; Summary
 ;; ---------------------------------------------------------------------------
 

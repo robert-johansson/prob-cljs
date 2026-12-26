@@ -141,18 +141,18 @@ This works in both rejection mode (probabilistic rejection) and MH mode (exact s
 2. Each step selects one random choice address uniformly at random
 3. Checks if the distribution supports `IProposable` — if so, uses drift proposal; otherwise resamples from prior
 4. Re-executes the program with trace replay (persistent hash-map for structural sharing)
-5. MH acceptance: `log-accept = (new-score - old-score) + log(old-size/new-size) + proposal-correction`
+5. MH acceptance: `log-accept = (new-score - old-score) + log(old-size/new-size) + reused-choices-lp + proposal-correction`, where `reused-choices-lp` is the change in prior log-prob of the replayed choices
 6. For drift proposals, correction includes prior log-prob ratio + proposal asymmetry: `(new-lp - old-lp) + (rev-lp - fwd-lp)`
 
 ### prob-cljs enumeration implementation
 
-1. **Discovery pass**: execute thunk once with `:enum-discovery true` to find all choice points, their domains, and per-value log-probs
-2. **Strategies**: `:full` (exhaustive odometer) or `:likely-first` (priority queue exploring high-probability combinations first)
-3. **Replay**: for each combo, build trace and replay via `make-replay-state`
+1. **`:full` strategy**: runs every execution path once. Each run replays a prefix of choices via `make-replay-state`, completes the path, and queues the untried siblings of the choice points it meets, so later choices may depend on earlier ones
+2. **`:likely-first` strategy**: priority queue exploring high-probability combinations first, over the choice points found in one discovery pass. Known limitation: gives wrong results when the set of choices varies between runs
+3. **Domains**: `:enum-discovery true` records each choice point's domain and per-value log-probs as it is reached
 4. **Collection**: `{:value return-val :log-prob (sum-choice-log-probs + score)}`; skip rejections
 5. **Normalization**: `log-sum-exp` for numerical stability; aggregate duplicate return values
 6. **Options**: `:max-executions` limits exploration for both strategies; `:strategy :likely-first` uses priority queue
-7. **Guards**: error if >1M combos (full strategy without max-executions) or non-enumerable ERP encountered
+7. **Guards**: error if a path allows >1M combos (without max-executions; also stops unbounded recursion) or non-enumerable ERP encountered
 
 ### Missing inference algorithms
 

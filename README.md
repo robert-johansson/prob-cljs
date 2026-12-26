@@ -20,7 +20,7 @@ Runs on:
 # Run the demo
 nbb -cp src examples/prob-demo.cljs
 
-# Run tests (295 tests)
+# Run tests (304 tests)
 nbb -cp src:test test/prob_tests.cljs
 ```
 
@@ -298,7 +298,7 @@ examples/
   prob-demo.cljs  - Comprehensive demo
   ink-task-list/  - React/Ink terminal UI example
 test/
-  prob_tests.cljs - Test suite (295 tests)
+  prob_tests.cljs - Test suite (304 tests)
 ```
 
 ## How It Works
@@ -307,7 +307,7 @@ test/
 
 **Single-site trace-based MH**: Initializes trace via rejection, then proposes changes to one random choice per step. Drift proposals for Gaussian and Beta; smart discrete proposals for Bernoulli, Categorical, etc. Persistent hash-map traces for structural sharing.
 
-**Enumeration**: Discovery pass finds all choice points and their domains. Full odometer or likelyFirst (priority queue) exploration. Normalization via log-sum-exp.
+**Enumeration**: Full enumeration runs every execution path once, discovering choice points as each path reaches them. The likelyFirst strategy uses a discovery pass, then a priority queue. Normalization via log-sum-exp.
 
 **CPS + SMC (particle filtering)**: The `smc-query` macro CPS-transforms the model body at macro expansion time via `cps_transform.cljc` (shared between Clojure macros and SCI). At each `sample`/`observe`/`factor`/`condition`, execution yields a checkpoint record containing the continuation. The SMC driver runs N particles through the model, resampling by weight at observe points (adaptive via effective sample size). Supports `let`, `if`, `do`, `fn`, `when`, `cond`, `case`, `and`, `or`, `loop`/`recur`, `doseq`, all ERPs, and primitive function calls.
 
